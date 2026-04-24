@@ -1,0 +1,100 @@
+import { Router, type IRouter } from "express";
+import { desc, eq } from "drizzle-orm";
+import { db, signinEntriesTable } from "@workspace/db";
+import {
+  CreateEntryBody,
+  ListEntriesResponse,
+  GetCurrentlySignedInResponse,
+} from "@workspace/api-zod";
+
+const router: IRouter = Router();
+
+router.get("/signin", async (req, res): Promise<void> => {
+  const entries = await db
+    .select()
+    .from(signinEntriesTable)
+    .orderBy(desc(signinEntriesTable.timestamp));
+
+  res.json(ListEntriesResponse.parse(entries));
+});
+
+router.post("/signin", async (req, res): Promise<void> => {
+  const parsed = CreateEntryBody.safeParse(req.body);
+  if (!parsed.success) {
+    req.log.warn({ errors: parsed.error.message }, "Invalid sign-in body");
+    res.status(400).json({ error: parsed.error.message });
+    return;
+  }
+
+  const [entry] = await db
+    .insert(signinEntriesTable)
+    .values({
+      fullName: parsed.data.fullName,
+      company: parsed.data.company,
+      trade: parsed.data.trade,
+      action: parsed.data.action,
+    })
+    .returning();
+
+  res.status(201).json({
+    id: entry.id,
+    fullName: entry.fullName,
+    company: entry.company,
+    trade: entry.trade,
+    action: entry.action,
+    timestamp: entry.timestamp,
+  });
+});
+
+router.delete("/signin/:id", async (req, res): Promise<void> => {
+  const id = parseInt(req.params.id, 10);
+  if (isNaN(id)) {
+    res.status(400).json({ error: "Invalid ID" });
+    return;
+  }
+  const deleted = await db
+    .delete(signinEntriesTable)
+    .where(eq(signinEntriesTable.id, id))
+    .returning();
+  if (!deleted.length) {
+    res.status(404).json({ error: "Entry not found" });
+    return;
+  }
+  res.status(204).send();
+});
+
+router.get("/signin/current", async (_req, res): Promise<void> => {
+  const allEntries = await db
+    .select()
+    .from(signinEntriesTable)
+    .orderBy(desc(signinEntriesTable.timestamp));
+
+  const workerMap = new Map<string, { fullName: string; company: string; trade: string; action: string; timestamp: Date }>();
+
+  for (const entry of allEntries) {
+    const key = entry.fullName.toLowerCase();
+    if (!workerMap.has(key)) {
+      workerMap.set(key, {
+        fullName: entry.fullName,
+        company: entry.company,
+        trade: entry.trade,
+        action: entry.action,
+        timestamp: entry.timestamp,
+      });
+    }
+  }
+
+  const currentlyIn = Array.from(workerMap.values())
+    .filter((w) => w.action === "sign_in")
+    .map((w) => ({
+      fullName: w.fullName,
+      company: w.company,
+      trade: w.trade,
+      signedInAt: w.timestamp,
+    }))
+    .sort((a, b) => b.signedInAt.getTime() - a.signedInAt.getTime());
+
+  res.json(GetCurrentlySignedInResponse.parse(currentlyIn));
+});
+
+export default router;
